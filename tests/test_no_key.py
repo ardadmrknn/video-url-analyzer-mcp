@@ -43,6 +43,7 @@ EXPECTED_TOOLS = {
     "get_video_frame",
     "list_video_contexts",
     "list_video_sources",
+    "prepare_media_for_client",
     "prepare_slideshow_assets",
     "prepare_video_context",
     "watch_and_analyze",

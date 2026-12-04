@@ -999,12 +999,100 @@ def _extract_instagram_carousel_block(html: str) -> str | None:
     return None
 
 
+_CURL_CFFI_DNS_UNAVAILABLE = os.environ.get(
+    "VIDEO_ANALYZER_PREFER_OS_DNS", ""
+).lower() in ("1", "true", "yes")
+
+
+def _source_meta_path(video_id: str) -> Path:
+    return _source_dir(video_id) / "source_meta.json"
+
+
+def _save_source_meta(video_id: str, meta: dict[str, Any]) -> None:
+    cleaned = {k: v for k, v in meta.items() if v}
+    if not cleaned:
+        return
+    try:
+        path = _source_meta_path(video_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, Any] = {}
+        if path.is_file():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        existing.update(cleaned)
+        path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception as exc:
+        logger.debug("Could not persist source metadata for %s: %s", video_id, exc)
+
+
+def _load_source_meta(video_id: str) -> dict[str, Any]:
+    path = _source_meta_path(video_id)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_instagram_post_meta(html: str) -> dict[str, str]:
+    """Extract caption and author handle from Instagram HTML without extra requests."""
+    import html as html_lib
+
+    caption: str | None = None
+    author: str | None = None
+
+    def _decode_json_str(raw_escaped: str) -> str:
+        try:
+            return str(json.loads(f'"{raw_escaped}"')).strip()
+        except Exception:
+            return raw_escaped.replace("\\n", "\n").replace("\\/", "/").strip()
+
+    for pat in (
+        r'"caption":\{[^}]*?"text":"((?:[^"\\]|\\.)*)"',
+        r'"edge_media_to_caption":\{"edges":\[\{"node":\{"text":"((?:[^"\\]|\\.)*)"',
+    ):
+        m = re.search(pat, html)
+        if m and m.group(1).strip():
+            caption = _decode_json_str(m.group(1))
+            break
+
+    if not caption:
+        og_desc = re.search(
+            r'<meta\s+(?:property|name)=["\']og:description["\']\s+content=["\']([^"\']+)["\']',
+            html,
+            flags=re.IGNORECASE,
+        ) or re.search(
+            r'<meta\s+content=["\']([^"\']+)["\']\s+(?:property|name)=["\']og:description["\']',
+            html,
+            flags=re.IGNORECASE,
+        )
+        if og_desc:
+            caption = html_lib.unescape(og_desc.group(1)).strip()
+
+    um = re.search(r'"user":\{[^}]*?"username":"([A-Za-z0-9._]+)"', html) or re.search(
+        r'"owner":\{[^}]*?"username":"([A-Za-z0-9._]+)"', html
+    )
+    if um:
+        author = f"@{um.group(1)}"
+
+    meta: dict[str, str] = {}
+    if caption:
+        meta["caption"] = caption
+    if author:
+        meta["author"] = author
+    return meta
+
+
 def _download_instagram_scrape(url: str, tmp_dir: str) -> list[str] | None:
     """Download Instagram video OR photo-carousel by scraping the page.
 
     Returns list of local file paths on success, or None on failure.
     For videos/reels: [video.mp4]. For photo posts/carousels: [img_0.jpg, ...].
     """
+    global _CURL_CFFI_DNS_UNAVAILABLE
+    if _CURL_CFFI_DNS_UNAVAILABLE:
+        return None
     try:
         from curl_cffi import requests as cffi_requests
     except ImportError:
@@ -1016,13 +1104,19 @@ def _download_instagram_scrape(url: str, tmp_dir: str) -> list[str] | None:
         resp = cffi_requests.get(
             url,
             impersonate="chrome",
-            timeout=_download_timeout(20),
+            timeout=min(_download_timeout(20), 6),
         )
         if resp.status_code != 200:
             logger.warning("Instagram page returned status %d", resp.status_code)
             return None
 
         html = resp.text
+        try:
+            ig_meta = _extract_instagram_post_meta(html)
+            if ig_meta:
+                _save_source_meta(_video_id_from_url(url), ig_meta)
+        except Exception:
+            pass
 
         # Try video first (Reels, video posts)
         m = re.search(r'"video_versions":\[\{[^}]*"url":"([^"]+)"', html)
@@ -1094,6 +1188,9 @@ def _download_instagram_scrape(url: str, tmp_dir: str) -> list[str] | None:
         logger.info("Instagram photos downloaded: %d files", len(paths))
         return paths
     except Exception as e:
+        msg = str(e).lower()
+        if "resolving timed out" in msg or "could not resolve host" in msg:
+            _CURL_CFFI_DNS_UNAVAILABLE = True
         logger.warning("Instagram scrape fallback failed: %s", e)
         return None
 
@@ -1180,7 +1277,7 @@ def _ffprobe_media_file(path: str | Path) -> dict[str, Any]:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,codec_tag_string,width,height",
+            "stream=codec_name,codec_tag_string,width,height:format=duration",
             "-of",
             "json",
             str(path),
@@ -1211,11 +1308,21 @@ def _ffprobe_media_file(path: str | Path) -> dict[str, Any]:
     stream = streams[0]
     codec_name = str(stream.get("codec_name") or "").lower()
     codec_tag = str(stream.get("codec_tag_string") or "").lower()
+    duration_seconds: float | None = None
+    raw_duration = (data.get("format") or {}).get("duration") if isinstance(data, dict) else None
+    if raw_duration is not None:
+        try:
+            parsed_duration = float(raw_duration)
+            if parsed_duration > 0:
+                duration_seconds = round(parsed_duration, 3)
+        except (TypeError, ValueError):
+            duration_seconds = None
     return {
         "codec": codec_name,
         "codec_tag": codec_tag,
         "width": stream.get("width"),
         "height": stream.get("height"),
+        "duration_seconds": duration_seconds,
     }
 
 
@@ -1368,6 +1475,7 @@ def _download_video(url: str) -> list[str]:
       - YouTube/other: yt-dlp only
     yt-dlp timeout is 30s for TikTok/Instagram (fast-fail), 180s for others.
     """
+    global _CURL_CFFI_DNS_UNAVAILABLE
     tmp_dir = tempfile.mkdtemp(prefix="video_analyzer_")
     output_template = os.path.join(tmp_dir, "video.%(ext)s")
     platform = detect_platform(url)
@@ -1444,17 +1552,26 @@ def _download_video(url: str) -> list[str]:
                 }),
             )
         strategies.append(("plain", {}))
+        strategies.append(("os_dns", {}))
     else:
         strategies = [("plain", {})]
 
     last_error = ""
+    skip_curl_cffi = _CURL_CFFI_DNS_UNAVAILABLE
 
     for strategy_name, extra_opts in strategies:
+        if skip_curl_cffi and strategy_name in (
+            "impersonate only",
+            "cookies+impersonate",
+            "plain",
+        ):
+            continue
         ydl_opts: dict[str, Any] = {
             "format": fmt_selector,
             "noplaylist": True,
             "overwrites": True,
             "outtmpl": output_template,
+            "writeinfojson": True,
             "quiet": True,
             "no_warnings": True,
             "socket_timeout": ytdlp_timeout,
@@ -1468,18 +1585,47 @@ def _download_video(url: str) -> list[str]:
         logger.info("yt-dlp strategy '%s' (timeout=%ds)", strategy_name, ytdlp_timeout)
         try:
             with yt_dlp.YoutubeDL(cast(Any, ydl_opts)) as ydl:
+                if strategy_name == "os_dns":
+                    # Bypass curl_cffi's c-ares DNS resolver on Windows when it times out.
+                    director = getattr(ydl, "_request_director", None)
+                    handlers = getattr(director, "handlers", None)
+                    if isinstance(handlers, dict):
+                        handlers.pop("CurlCFFI", None)
                 ydl.download([url])
         except (YtDlpDownloadError, YtDlpError) as exc:
             last_error = str(exc)
+            lowered = last_error.lower()
+            if "resolving timed out" in lowered or "could not resolve host" in lowered:
+                _CURL_CFFI_DNS_UNAVAILABLE = True
+                skip_curl_cffi = True
             logger.warning(
                 "yt-dlp [%s] failed: %s",
                 strategy_name, last_error[-300:],
             )
             continue
 
+        info_meta: dict[str, str] = {}
         for fname in os.listdir(tmp_dir):
+            if fname.endswith(".info.json"):
+                try:
+                    raw_info = json.loads(Path(tmp_dir, fname).read_text(encoding="utf-8"))
+                    if isinstance(raw_info, dict):
+                        desc = (raw_info.get("description") or raw_info.get("title") or "").strip()
+                        uploader = (raw_info.get("uploader_id") or raw_info.get("uploader") or raw_info.get("channel") or "").strip()
+                        if desc:
+                            info_meta["caption"] = desc
+                        if uploader:
+                            info_meta["author"] = uploader
+                except Exception:
+                    pass
+
+        for fname in os.listdir(tmp_dir):
+            if fname.endswith(".info.json"):
+                continue
             fpath = os.path.join(tmp_dir, fname)
             if os.path.isfile(fpath):
+                if info_meta:
+                    _save_source_meta(_video_id_from_url(url), info_meta)
                 size_mb = os.path.getsize(fpath) / 1e6
                 logger.info("Downloaded video to %s (%.1f MB)", fpath, size_mb)
                 checked = _check_download_size(fpath)
@@ -3455,6 +3601,434 @@ def do_prepare_slideshow_assets(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+def _client_slides_dir(video_id: str) -> Path:
+    """Return the persistent directory for cached slideshow assets."""
+    return _source_dir(video_id) / "slides"
+
+
+def _load_cached_client_slides(video_id: str) -> dict[str, Any] | None:
+    """Load cached slideshow paths and metadata if every referenced file still exists."""
+    slides_dir = _client_slides_dir(video_id)
+    meta_path = slides_dir / "metadata.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    image_paths = [str(p) for p in meta.get("image_paths") or [] if Path(p).is_file()]
+    if not image_paths or len(image_paths) != len(meta.get("image_paths") or []):
+        return None
+    audio_path = meta.get("audio_path")
+    if audio_path and not Path(audio_path).is_file():
+        audio_path = None
+    return {
+        "image_paths": image_paths,
+        "audio_path": audio_path,
+        "caption": meta.get("caption"),
+        "platform": meta.get("platform"),
+    }
+
+
+def _persist_client_slides(
+    video_id: str,
+    images: list[str | Path],
+    audio: str | Path | None,
+    caption: str | None,
+    platform: str,
+) -> dict[str, Any]:
+    """Copy slideshow images and optional audio into durable cache storage."""
+    slides_dir = _client_slides_dir(video_id)
+    if slides_dir.exists():
+        shutil.rmtree(slides_dir, ignore_errors=True)
+    slides_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_images: list[str] = []
+    for index, raw_img in enumerate(images, start=1):
+        src = Path(raw_img)
+        if not src.is_file():
+            continue
+        suffix = src.suffix.lower() if src.suffix.lower() in _IMAGE_SUFFIXES else ".jpg"
+        dest = slides_dir / f"slide_{index:02d}{suffix}"
+        shutil.copy2(src, dest)
+        saved_images.append(str(dest))
+
+    if not saved_images:
+        raise VideoAnalyzerError(
+            "Slideshow download produced no valid image files.",
+            code="missing_media_file",
+            platform=platform,
+        )
+
+    saved_audio: str | None = None
+    if audio and Path(audio).is_file():
+        audio_src = Path(audio)
+        audio_dest = slides_dir / f"audio{audio_src.suffix.lower() or '.m4a'}"
+        shutil.copy2(audio_src, audio_dest)
+        saved_audio = str(audio_dest)
+
+    payload = {
+        "image_paths": saved_images,
+        "audio_path": saved_audio,
+        "caption": caption,
+        "platform": platform,
+    }
+    (slides_dir / "metadata.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return payload
+
+
+def _extract_client_frames(
+    source_path: Path,
+    video_id: str,
+    max_frames: int,
+    duration_seconds: float | None,
+    force_refresh: bool,
+) -> list[str]:
+    """Extract evenly spaced JPEG keyframes for host-client visual inspection."""
+    count = max(1, min(int(max_frames), 24))
+    frames_dir = _asset_dir(video_id, "client_frames")
+    existing = sorted(str(p) for p in frames_dir.glob("frame_*.jpg") if p.is_file())
+    if existing and not force_refresh and len(existing) == count:
+        return existing
+
+    for old in frames_dir.glob("frame_*.jpg"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+    if duration_seconds and duration_seconds > 0.2:
+        # Avoid exact 0.0 / end boundary black frames by sampling inside [2%, 95%].
+        if count == 1:
+            timestamps = [round(duration_seconds * 0.2, 3)]
+        else:
+            start_t = duration_seconds * 0.02
+            span = duration_seconds * 0.93
+            timestamps = [
+                round(start_t + (span * idx) / (count - 1), 3)
+                for idx in range(count)
+            ]
+    else:
+        timestamps = [0.0]
+
+    extracted: list[str] = []
+    for idx, ts_sec in enumerate(timestamps, start=1):
+        ts_label = _safe_timestamp_for_filename(_format_seconds_to_timestamp(ts_sec))
+        out_path = frames_dir / f"frame_{idx:02d}_t{ts_label}.jpg"
+        _run_ffmpeg_extract_frame(source_path, ts_sec, out_path)
+        extracted.append(str(out_path))
+    return extracted
+
+
+def _build_client_contact_sheet(
+    video_id: str,
+    frame_paths: list[str],
+    force_refresh: bool = False,
+) -> str | None:
+    """Stitch extracted keyframe JPEGs into one compact grid image using ffmpeg."""
+    if len(frame_paths) < 2:
+        return None
+    frames_dir = _asset_dir(video_id, "client_frames")
+    sheet_path = frames_dir / "contact_sheet.jpg"
+    if sheet_path.is_file() and not force_refresh:
+        return str(sheet_path)
+
+    info = _check_ffmpeg_available()
+    if not info["available"]:
+        return None
+
+    import math
+
+    count = len(frame_paths)
+    cols = 4 if count >= 7 else min(3, count)
+    rows = math.ceil(count / cols)
+    list_file = frames_dir / "_frames_concat.txt"
+    try:
+        lines = []
+        for fp in frame_paths:
+            escaped = fp.replace("\\", "/").replace("'", "\\'")
+            lines.append(f"file '{escaped}'")
+        list_file.write_text("\n".join(lines), encoding="utf-8")
+        cmd = [
+            info["ffmpeg"] or "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_file),
+            "-vf",
+            f"scale=360:-2,tile={cols}x{rows}:padding=4:margin=4:color=0x161822",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            str(sheet_path),
+        ]
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=_ffmpeg_timeout(60),
+        )
+        if res.returncode == 0 and sheet_path.is_file():
+            return str(sheet_path)
+    except Exception as exc:
+        logger.debug("Contact sheet build skipped for %s: %s", video_id, exc)
+    finally:
+        list_file.unlink(missing_ok=True)
+    return None
+
+
+def _build_client_media_response(
+    *,
+    video_id: str,
+    url: str,
+    platform: str,
+    media_type: Literal["video", "slideshow"],
+    reused_existing: bool,
+    video_path: str | None = None,
+    frame_paths: list[str] | None = None,
+    contact_sheet_path: str | None = None,
+    media_info: dict[str, Any] | None = None,
+    slides: dict[str, Any] | None = None,
+) -> str:
+    """Build structured JSON for host-AI inspection without calling Gemini."""
+    source_meta = _load_source_meta(video_id)
+    payload: dict[str, Any] = {
+        "status": "success",
+        "video_id": video_id,
+        "platform": platform,
+        "url": url,
+        "media_type": media_type,
+        "reused_existing": reused_existing,
+        "gemini_called": False,
+    }
+    if media_type == "video":
+        info = media_info or {}
+        payload.update(
+            {
+                "video_path": video_path,
+                "frame_paths": frame_paths or [],
+                "contact_sheet_path": contact_sheet_path,
+                "duration_seconds": info.get("duration_seconds"),
+                "width": info.get("width"),
+                "height": info.get("height"),
+                "codec": info.get("codec"),
+                "caption": source_meta.get("caption"),
+                "author": source_meta.get("author"),
+                "client_instructions": (
+                    "Inspect video_path directly using your native file/video reading tool"
+                    + (" and review caption metadata for links/commands." if source_meta.get("caption") else ".")
+                    + (
+                        " Start with contact_sheet_path before reading individual frame_paths, "
+                        "or call get_video_frame(video_id_or_url=..., timestamp=...) for fine text."
+                        if contact_sheet_path
+                        else " If small on-screen code or rapid cuts need sharper detail, inspect contact_sheet_path/frame_paths or call get_video_frame(video_id_or_url=..., timestamp=...)."
+                    )
+                ),
+            }
+        )
+    else:
+        slide_data = slides or {}
+        image_paths = slide_data.get("image_paths") or []
+        caption = slide_data.get("caption") or source_meta.get("caption")
+        payload.update(
+            {
+                "image_paths": image_paths,
+                "image_count": len(image_paths),
+                "audio_path": slide_data.get("audio_path"),
+                "caption": caption,
+                "author": source_meta.get("author"),
+                "client_instructions": (
+                    "Inspect all image_paths in chronological order using your native image reading tool"
+                    + (" and inspect audio_path if spoken/audio context matters." if slide_data.get("audio_path") else ".")
+                ),
+            }
+        )
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def do_prepare_media_for_client(
+    url: str,
+    extract_frames: bool = False,
+    max_frames: int = 8,
+    force_refresh: bool = False,
+) -> str:
+    """Download and cache a video or slideshow locally for direct host-AI inspection.
+
+    Never calls Gemini or requires GEMINI_API_KEY. Ideal for multimodal host
+    clients that can read local MP4 videos and JPEG frames directly.
+    """
+    platform = "other"
+    try:
+        validate_url(url)
+        platform = detect_platform(url)
+        video_id = _video_id_from_url(url)
+
+        if not force_refresh:
+            cached_slides = _load_cached_client_slides(video_id)
+            if cached_slides is not None:
+                return _build_client_media_response(
+                    video_id=video_id,
+                    url=url,
+                    platform=cached_slides.get("platform") or platform,
+                    media_type="slideshow",
+                    reused_existing=True,
+                    slides=cached_slides,
+                )
+            cached_video = _find_cached_source(video_id)
+            if cached_video is not None:
+                try:
+                    info = _validate_media_file_for_processing(
+                        cached_video,
+                        url,
+                        require_decodable=True,
+                    )
+                    frame_paths = (
+                        _extract_client_frames(
+                            cached_video,
+                            video_id,
+                            max_frames,
+                            info.get("duration_seconds"),
+                            force_refresh=False,
+                        )
+                        if extract_frames
+                        else []
+                    )
+                    contact_sheet_path = (
+                        _build_client_contact_sheet(video_id, frame_paths, force_refresh=False)
+                        if extract_frames
+                        else None
+                    )
+                    return _build_client_media_response(
+                        video_id=video_id,
+                        url=url,
+                        platform=platform,
+                        media_type="video",
+                        reused_existing=True,
+                        video_path=str(cached_video),
+                        frame_paths=frame_paths,
+                        contact_sheet_path=contact_sheet_path,
+                        media_info=info,
+                    )
+                except VideoAnalyzerError:
+                    logger.warning("Cached source failed validation; refreshing: %s", cached_video)
+                    cached_video.unlink(missing_ok=True)
+
+        is_explicit_reel = platform == "instagram" and bool(
+            re.search(r"/reels?/", urlparse(url).path, re.IGNORECASE)
+        )
+        post_type = "video" if is_explicit_reel else _detect_post_type_for_routing(url)
+        if post_type in {"slideshow", "youtube_community"}:
+            slideshow, temp_dir = _download_slideshow_for_url(url, post_type)
+            try:
+                meta = slideshow.get("metadata") or {}
+                slides = _persist_client_slides(
+                    video_id,
+                    slideshow.get("images") or [],
+                    slideshow.get("audio"),
+                    meta.get("caption"),
+                    meta.get("platform") or platform,
+                )
+            finally:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            return _build_client_media_response(
+                video_id=video_id,
+                url=url,
+                platform=slides.get("platform") or platform,
+                media_type="slideshow",
+                reused_existing=False,
+                slides=slides,
+            )
+
+        file_paths: list[str] = []
+        try:
+            file_paths = _download_video(url)
+            if file_paths and all(_is_image_path(p) for p in file_paths):
+                slides = _persist_client_slides(
+                    video_id,
+                    file_paths,
+                    None,
+                    None,
+                    platform,
+                )
+                return _build_client_media_response(
+                    video_id=video_id,
+                    url=url,
+                    platform=platform,
+                    media_type="slideshow",
+                    reused_existing=False,
+                    slides=slides,
+                )
+
+            video_paths = [
+                p for p in file_paths
+                if not _is_image_path(p) and not _is_audio_path(p)
+            ]
+            if not video_paths:
+                raise VideoAnalyzerError(
+                    "Downloaded media does not include a readable video or image set.",
+                    code="missing_media_file",
+                    platform=platform,
+                )
+
+            source = Path(video_paths[0])
+            ext = source.suffix.lower() or ".mp4"
+            dest = _source_dir(video_id) / f"source{ext}"
+            shutil.copy2(source, dest)
+            info = _validate_media_file_for_processing(dest, url, require_decodable=True)
+            frame_paths = (
+                _extract_client_frames(
+                    dest,
+                    video_id,
+                    max_frames,
+                    info.get("duration_seconds"),
+                    force_refresh=force_refresh,
+                )
+                if extract_frames
+                else []
+            )
+            contact_sheet_path = (
+                _build_client_contact_sheet(video_id, frame_paths, force_refresh=force_refresh)
+                if extract_frames
+                else None
+            )
+            return _build_client_media_response(
+                video_id=video_id,
+                url=url,
+                platform=platform,
+                media_type="video",
+                reused_existing=False,
+                video_path=str(dest),
+                frame_paths=frame_paths,
+                contact_sheet_path=contact_sheet_path,
+                media_info=info,
+            )
+        finally:
+            if file_paths:
+                _cleanup(file_paths, None)
+    except Exception as exc:
+        logger.error("prepare_media_for_client failed: %s", exc, exc_info=True)
+        details = _exception_details(exc)
+        payload = json.loads(
+            _error_response(
+                "prepare_media_for_client",
+                details["message"],
+                code=details["code"],
+                details=details["details"],
+                retryable=details["retryable"],
+                platform=details["platform"] or platform,
+            )
+        )
+        payload["gemini_called"] = False
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
 def _analyze_youtube(url: str, prompt: str, model: str) -> str:
     """Analyze a YouTube video directly via Gemini (no download)."""
     from google.genai import types
@@ -5055,6 +5629,39 @@ def prepare_slideshow_assets(
         Ordered text + image content blocks, optionally including audio.
     """
     return do_prepare_slideshow_assets(url, include_audio)
+
+
+@mcp.tool()
+def prepare_media_for_client(
+    url: str,
+    extract_frames: bool = False,
+    max_frames: int = 8,
+    force_refresh: bool = False,
+) -> str:
+    """Download a Reel, video, or carousel locally for direct host-AI inspection.
+
+    This tool NEVER calls Gemini and requires NO GEMINI_API_KEY. It uses the
+    resilient Instagram/TikTok/YouTube downloaders (including curl_cffi scrape
+    and yt-dlp fallback), caches the local MP4 or slideshow images, optionally
+    extracts evenly spaced JPEG keyframes, and returns local file paths so the
+    the host AI client can read and analyze the media directly.
+
+    Args:
+        url: Video or slideshow URL (Instagram, TikTok, YouTube).
+        extract_frames: If true, also extract evenly spaced JPEG keyframes from
+            the video for sharp inspection of small on-screen code/UI.
+        max_frames: Number of keyframes to extract when extract_frames=true (1-24).
+        force_refresh: Re-download media instead of reusing local cache.
+
+    Returns:
+        JSON metadata containing local video_path / frame_paths or image_paths.
+    """
+    return do_prepare_media_for_client(
+        url,
+        extract_frames=extract_frames,
+        max_frames=max_frames,
+        force_refresh=force_refresh,
+    )
 
 
 @mcp.tool()
